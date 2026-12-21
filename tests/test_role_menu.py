@@ -85,8 +85,11 @@ def test_student_gets_the_one_time_links(menu):
     assert service.store.get_visitor(EVA["id"])["role"] == "student"
     assert api.last("editMessageText")["text"] == "Ваш выбор: 🎓 Я ученик"
 
+    sent_before = len(api.calls)
     service.handle(join_request(EVA))
     assert service.store.get(EVA["id"])["status"] == "active"
+    # No parent, so the only message goes to the student.
+    assert [p["chat_id"] for m, p in api.calls[sent_before:] if m == "sendMessage"] == [EVA["id"]]
     # Pressing an old menu again does not open a second trial.
     service.handle(pick(EVA, "p"))
     assert "Доступ в чат открыт" in api.sent(EVA["id"])[-1]
@@ -119,7 +122,10 @@ def test_parent_gets_a_link_for_the_child_and_admins_see_who_came(menu):
     trial = service.store.get(KID["id"])
     assert trial["referred_by"] == MOM["id"] and trial["status"] == "approved"
     assert "от родителя: Мама (@mom)" in api.sent(ADMIN)[-1]
+    sent_to_mom = len(api.sent(MOM["id"]))
     service.handle(join_request(KID))
+    assert len(api.sent(MOM["id"])) == sent_to_mom + 1
+    assert "По вашей ссылке" in api.sent(MOM["id"])[-1] and "Коля" in api.sent(MOM["id"])[-1]
 
     # Someone else opens the same link and does not pick a role yet.
     service.handle(private(f"/start {code}", BOB))

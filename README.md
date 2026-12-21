@@ -19,7 +19,7 @@ Join requests made through links the bot did not create are left alone, so the c
 With `ROLE_MENU=true`, a new person who has passed the channel check is asked who they are:
 
 - **Student** — the usual path: a request (approved at once with `AUTO_APPROVE`) and personal one-time join links.
-- **Parent** — no trial. The bot gives the parent a personal link to the bot (`?start=fam_…`) inside a message to forward to the child. Whoever opens it is recorded as referred by that parent; the child then picks «student» and gets the join links. The parent's sponsor source carries over to the child, and such a child is not counted against the sponsor link's limit.
+- **Parent** — no trial. The bot gives the parent a personal link to the bot (`?start=fam_…`) inside a message to forward to the child. Whoever opens it is recorded as referred by that parent; the child then picks «student» and gets the join links. When the child joins the chat, the parent gets a message. The parent's sponsor source carries over to the child, and such a child is not counted against the sponsor link's limit.
 - **Teacher** / **Just looking** — no link, a welcome message pointing to the channel. Admins are told about teachers, not about the curious.
 
 `/parents` (and the 👪 button in the panel) lists parents with how many people opened their link and how many joined the chat; a parent's entry lists each of them with their choice and status. The user card, the panel counters and `/export` show the role too.

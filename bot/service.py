@@ -681,7 +681,8 @@ class Service:
             "Спасибо! Ознакомительные чаты — для учеников, поэтому приглашение в них "
             "получает сам ребёнок.\n\n"
             "Перешлите ребёнку следующее сообщение. Когда он откроет ссылку, подпишется "
-            "на канал школы и выберет «Я ученик», я пришлю ему приглашение.",
+            "на канал школы и выберет «Я ученик», я пришлю ему приглашение, "
+            "а вам сообщу, когда он войдёт в чат.",
         )
         self.send(
             user_id,
@@ -1197,6 +1198,12 @@ class Service:
         if row["invite_link"]:
             self.safe("revokeChatInviteLink", chat_id=chat_id, invite_link=row["invite_link"])
         self.send(user_id, f"Добро пожаловать! Доступ в чат открыт до {when(expires)}.")
+        if parent_id := row["referred_by"]:
+            self.send(
+                parent_id,
+                "По вашей ссылке в ознакомительный чат школы «Апекс» вошёл ученик: "
+                f"{escape(row['display_name'])}. Пробный доступ открыт до {when(expires)}.",
+            )
 
     def on_chat_member(self, change: dict) -> None:
         chat_id = change["chat"]["id"]
