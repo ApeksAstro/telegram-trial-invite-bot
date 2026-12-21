@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS trials (
     extra_tagged_at INTEGER,
     followup_sent_at INTEGER,
     source          TEXT,
-    sub_checked_at  INTEGER
+    sub_checked_at  INTEGER,
+    referred_by     INTEGER
 );
 CREATE INDEX IF NOT EXISTS ix_trials_status_expires ON trials (status, expires_at);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -48,7 +49,22 @@ CREATE TABLE IF NOT EXISTS sources (
     max_uses   INTEGER NOT NULL DEFAULT 150,
     revoked_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS visitors (
+    tg_user_id    INTEGER PRIMARY KEY,
+    username      TEXT,
+    display_name  TEXT NOT NULL,
+    role          TEXT,
+    source        TEXT,
+    referred_by   INTEGER,
+    ref_code      TEXT UNIQUE,
+    first_seen_at INTEGER NOT NULL,
+    role_at       INTEGER
+);
+CREATE INDEX IF NOT EXISTS ix_visitors_referred_by ON visitors (referred_by);
 """
+
+# Who the person said they are in the start menu (ROLE_MENU). Only students get a trial.
+ROLES = {"student": "ученик", "parent": "родитель", "teacher": "педагог", "other": "интересуется"}
 
 # pending      - asked, waiting for an admin
 # approved     - admin said yes, the person has a link but has not joined yet
@@ -83,18 +99,16 @@ class Store:
         if "followup_sent_at" not in columns:
             self.db.execute("ALTER TABLE trials ADD COLUMN followup_sent_at INTEGER")
             # Do not retroactively message historical expired trials on migration.
-            self.db.execute(
-                "UPDATE trials SET followup_sent_at = 0 WHERE status = 'expired'"
-            )
+            self.db.execute("UPDATE trials SET followup_sent_at = 0 WHERE status = 'expired'")
         if "source" not in columns:
             self.db.execute("ALTER TABLE trials ADD COLUMN source TEXT")
         self.db.execute("CREATE INDEX IF NOT EXISTS ix_trials_source ON trials (source)")
         if "sub_checked_at" not in columns:
             self.db.execute("ALTER TABLE trials ADD COLUMN sub_checked_at INTEGER")
             # Do not retroactively ban active members who joined before sub check existed.
-            self.db.execute(
-                "UPDATE trials SET sub_checked_at = 0 WHERE status = 'active'"
-            )
+            self.db.execute("UPDATE trials SET sub_checked_at = 0 WHERE status = 'active'")
+        if "referred_by" not in columns:
+            self.db.execute("ALTER TABLE trials ADD COLUMN referred_by INTEGER")
         src_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(sources)")}
         if "max_uses" not in src_cols:
             self.db.execute("ALTER TABLE sources ADD COLUMN max_uses INTEGER NOT NULL DEFAULT 150")
@@ -164,21 +178,23 @@ class Store:
         name: str,
         now: int,
         source: str | None = None,
+        referred_by: int | None = None,
     ) -> None:
         """New request, or a fresh one over a row an admin has reset."""
         self.db.execute(
-            "INSERT INTO trials (tg_user_id, username, display_name, status, requested_at, source) "
-            "VALUES (?, ?, ?, 'pending', ?, ?) "
+            "INSERT INTO trials (tg_user_id, username, display_name, status, requested_at, "
+            "source, referred_by) VALUES (?, ?, ?, 'pending', ?, ?, ?) "
             "ON CONFLICT (tg_user_id) DO UPDATE SET username = excluded.username, "
             "display_name = excluded.display_name, status = 'pending', "
             "requested_at = excluded.requested_at, source = excluded.source, "
+            "referred_by = excluded.referred_by, "
             "decided_at = NULL, decided_by = NULL, "
             "invite_link = NULL, link_expires_at = NULL, joined_at = NULL, expires_at = NULL, "
             "reminded_at = NULL, removed_at = NULL, fail_notified = 0, remind = 0, "
             "extra_invite_link = NULL, extra_joined_at = NULL, extra_tagged_at = NULL, "
             "followup_sent_at = NULL, sub_checked_at = NULL "
             "WHERE trials.status = 'reset'",
-            (user_id, username, name, now, source),
+            (user_id, username, name, now, source, referred_by),
         )
 
     def move(self, user_id: int, expected: str | tuple[str, ...], **fields) -> bool:
@@ -288,9 +304,7 @@ class Store:
         ).fetchall()
 
     def set_sub_checked(self, user_id: int, now: int) -> None:
-        self.db.execute(
-            "UPDATE trials SET sub_checked_at = ? WHERE tg_user_id = ?", (now, user_id)
-        )
+        self.db.execute("UPDATE trials SET sub_checked_at = ? WHERE tg_user_id = ?", (now, user_id))
 
     def source_stats(self) -> list[sqlite3.Row]:
         """Aggregate trial counts grouped by deep-link source."""
@@ -352,11 +366,92 @@ class Store:
         return cursor.rowcount == 1
 
     def set_source_limit(self, slug: str, max_uses: int) -> bool:
-        cursor = self.db.execute(
-            "UPDATE sources SET max_uses = ? WHERE slug = ?", (max_uses, slug)
-        )
+        cursor = self.db.execute("UPDATE sources SET max_uses = ? WHERE slug = ?", (max_uses, slug))
         return cursor.rowcount == 1
 
     def delete_source(self, slug: str) -> bool:
         cursor = self.db.execute("DELETE FROM sources WHERE slug = ?", (slug,))
         return cursor.rowcount == 1
+
+    # --- start menu: who the person is and who sent them ---------------------------------
+
+    def get_visitor(self, user_id: int) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM visitors WHERE tg_user_id = ?", (user_id,)).fetchone()
+
+    def visitor_by_ref(self, code: str) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM visitors WHERE ref_code = ?", (code,)).fetchone()
+
+    def see_visitor(
+        self,
+        user_id: int,
+        username: str | None,
+        name: str,
+        now: int,
+        source: str | None = None,
+        referred_by: int | None = None,
+    ) -> None:
+        """Remember someone who was shown the menu. The first source and referrer stick."""
+        self.db.execute(
+            "INSERT INTO visitors (tg_user_id, username, display_name, source, referred_by, "
+            "first_seen_at) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (tg_user_id) DO UPDATE SET username = excluded.username, "
+            "display_name = excluded.display_name, "
+            "source = coalesce(visitors.source, excluded.source), "
+            "referred_by = coalesce(visitors.referred_by, excluded.referred_by)",
+            (user_id, username, name, source, referred_by, now),
+        )
+
+    def set_role(self, user_id: int, role: str, now: int) -> None:
+        self.db.execute(
+            "UPDATE visitors SET role = ?, role_at = ? WHERE tg_user_id = ?", (role, now, user_id)
+        )
+
+    def set_ref_code(self, user_id: int, code: str) -> bool:
+        """Give a parent their personal code; False if the code is taken (draw another)."""
+        cursor = self.db.execute(
+            "UPDATE OR IGNORE visitors SET ref_code = ? WHERE tg_user_id = ? AND ref_code IS NULL",
+            (code, user_id),
+        )
+        return cursor.rowcount == 1
+
+    def role_counts(self) -> dict[str, int]:
+        rows = self.db.execute(
+            "SELECT role, COUNT(*) AS cnt FROM visitors WHERE role IS NOT NULL GROUP BY role"
+        ).fetchall()
+        return {row["role"]: row["cnt"] for row in rows}
+
+    def visitors_by_role(self, role: str) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT * FROM visitors WHERE role = ? ORDER BY role_at DESC", (role,)
+        ).fetchall()
+
+    def all_visitors(self) -> list[sqlite3.Row]:
+        return self.db.execute("SELECT * FROM visitors ORDER BY first_seen_at DESC").fetchall()
+
+    def parents(self) -> list[sqlite3.Row]:
+        """Everyone who has a personal link, with how many came by it and how many got in."""
+        return self.db.execute(
+            "SELECT p.*, "
+            "(SELECT COUNT(*) FROM visitors v WHERE v.referred_by = p.tg_user_id) AS came, "
+            "(SELECT COUNT(*) FROM trials t WHERE t.referred_by = p.tg_user_id "
+            " AND t.joined_at IS NOT NULL) AS joined "
+            "FROM visitors p WHERE p.ref_code IS NOT NULL ORDER BY p.role_at DESC"
+        ).fetchall()
+
+    def referred(self, parent_id: int) -> list[sqlite3.Row]:
+        """People who opened this parent's link, with their trial if they got one."""
+        return self.db.execute(
+            "SELECT v.*, t.status AS trial_status, t.joined_at "
+            "FROM visitors v LEFT JOIN trials t ON t.tg_user_id = v.tg_user_id "
+            "WHERE v.referred_by = ? ORDER BY v.first_seen_at",
+            (parent_id,),
+        ).fetchall()
+
+    def find_visitor(self, ref: str) -> sqlite3.Row | None:
+        """Like `find`, among people who went through the start menu."""
+        ref = ref.strip()
+        if ref.lstrip("-").isdigit():
+            return self.get_visitor(int(ref))
+        return self.db.execute(
+            "SELECT * FROM visitors WHERE lower(username) = ?", (ref.lstrip("@").lower(),)
+        ).fetchone()

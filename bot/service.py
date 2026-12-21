@@ -8,13 +8,14 @@ import json
 import logging
 import random
 import re
+import secrets
 import time
 from datetime import UTC, datetime, timedelta, timezone
 from html import escape
 
 from bot import wheel
 from bot.config import DAY, HOUR, Config
-from bot.store import USED_UP, Store
+from bot.store import ROLES, USED_UP, Store
 from bot.tg import TgError
 
 log = logging.getLogger("bot")
@@ -38,6 +39,17 @@ SRC_SETLIM = "slv"  # callback data prefix: set preset limit (slv:<slug>:<num>)
 SRC_LIM_CUSTOM = "slc"  # callback data prefix: ask admin to type a custom numeric limit
 SRC_DEL = "src_del"  # callback data prefix: delete a saved source from catalog
 PANEL = "adm"  # callback data prefix for admin control panel actions
+ROLE = "role"  # callback data prefix: a person picks who they are in the start menu
+ROLE_CODES = {"s": "student", "p": "parent", "t": "teacher", "o": "other"}
+ROLE_BUTTONS = {
+    "student": "🎓 Я ученик",
+    "parent": "👪 Я родитель",
+    "teacher": "🧑‍🏫 Я педагог",
+    "other": "👀 Просто интересуюсь",
+}
+PARENTS = "par"  # callback data prefix: admin view of parents' links ("par:" or "par:<id>")
+REF_PREFIX = "fam_"  # start payload of a parent's personal link for their child
+REF_ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789"
 PANEL_BTN_MAIN = "🎛 Панель"
 PANEL_BTN_SOURCES = "🔗 Ссылки"
 PANEL_BTN_LIST = "👥 В чате"
@@ -47,10 +59,39 @@ ADMIN_REPLY_KB = {
 }
 SOURCE_RE = re.compile(r"[A-Za-z0-9_-]{1,54}")
 _TRANSLIT = {
-    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh",
-    "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o",
-    "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "ts",
-    "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    "а": "a",
+    "б": "b",
+    "в": "v",
+    "г": "g",
+    "д": "d",
+    "е": "e",
+    "ё": "e",
+    "ж": "zh",
+    "з": "z",
+    "и": "i",
+    "й": "y",
+    "к": "k",
+    "л": "l",
+    "м": "m",
+    "н": "n",
+    "о": "o",
+    "п": "p",
+    "р": "r",
+    "с": "s",
+    "т": "t",
+    "у": "u",
+    "ф": "f",
+    "х": "h",
+    "ц": "ts",
+    "ч": "ch",
+    "ш": "sh",
+    "щ": "sch",
+    "ъ": "",
+    "ы": "y",
+    "ь": "",
+    "э": "e",
+    "ю": "yu",
+    "я": "ya",
 }
 LINK_NOTES = {
     "sent": "",
@@ -63,6 +104,7 @@ ADMIN_HELP = (
     "/pending — заявки, которые ждут решения\n"
     "/list — кто сейчас в чате и до какого числа\n"
     "/sources — спонсорские ссылки: создание, статистика и кто откуда пришёл\n"
+    "/parents — родители: их ссылки для детей и кто по ним пришёл\n"
     "/newsource — создать новую спонсорскую ссылку\n"
     "/export — скачать список участников (активных и всех) в .txt\n"
     "/remind — ещё раз прислать ссылку всем, кого одобрили, но кто так и не вошёл "
@@ -178,6 +220,24 @@ def slugify_source(text: str) -> str:
 def source_tag(row) -> str:
     src = row["source"] if "source" in row.keys() else None
     return f" [источник: <code>{escape(src)}</code>]" if src else ""
+
+
+def display_name(sender: dict) -> str:
+    name = " ".join(part for part in (sender.get("first_name"), sender.get("last_name")) if part)
+    return (name or sender.get("username") or f"id {sender['id']}")[:128]
+
+
+TRIAL_STATES = {
+    "pending": "ждёт одобрения",
+    "approved": "получил ссылку, ещё не вошёл",
+    "active": "в чате",
+    "expired": "был в чате, срок вышел",
+    "left": "вышел из чата сам",
+    "revoked": "доступ закрыт администратором",
+    "rejected": "заявку отклонили",
+    "unsubscribed": "отписался от канала, убран",
+    "reset": "доступ сброшен",
+}
 
 
 class Service:
@@ -351,6 +411,7 @@ class Service:
             "/pending": self.cmd_pending,
             "/list": self.cmd_list,
             "/sources": self.cmd_sources,
+            "/parents": self.cmd_parents,
             "/export": self.cmd_export,
             "/remind": self.cmd_remind,
             "/extend": self.cmd_extend,
@@ -479,7 +540,10 @@ class Service:
             return
         row = self.store.get(user_id)
         note = LINK_NOTES[self.send_link(row)]
-        self.tell_admins(f"Заявка одобрена автоматически: {person(row)}{source_tag(row)}{note}")
+        self.tell_admins(
+            f"Заявка одобрена автоматически: {person(row)}{source_tag(row)}{self.ref_tag(row)}"
+            f"{note}"
+        )
 
     def _check_source_allowed(self, source: str | None) -> str | None:
         """Return a rejection message if the sponsor link is revoked or exhausted, else None."""
@@ -521,44 +585,159 @@ class Service:
         elif self.chat_id is None:
             self.send(user_id, "Бот ещё настраивается. Попробуйте позже.")
         else:
-            if rejection := self._check_source_allowed(source):
+            payload = source
+            source, referrer = self._resolve_payload(payload, user_id)
+            # A child sent by a parent is not counted against a sponsor link's limit.
+            if referrer is None and (rejection := self._check_source_allowed(source)):
                 self.send(user_id, rejection)
                 return
             sub = self.check_subscribed(user_id)
             if sub is False:
-                self.send_sub_prompt(user_id, source)
+                self.send_sub_prompt(user_id, payload)
                 return
             if sub is None:
                 self.send(user_id, "Не удалось проверить подписку на канал. Попробуйте позже.")
                 return
-            name = (
-                " ".join(
-                    part for part in (sender.get("first_name"), sender.get("last_name")) if part
-                )
-                or sender.get("username")
-                or f"id {user_id}"
-            )
-            self.store.request(user_id, sender.get("username"), name[:128], self.now(), source)
-            if self.cfg.auto_approve:
-                self._auto_approve(user_id)
+            if self.cfg.role_menu:
+                self.store.see_visitor(
+                    user_id, sender.get("username"), display_name(sender), self.now(),
+                    source, referrer,
+                )  # fmt: skip
+                self.send_role_menu(user_id)
                 return
-            row = self.store.get(user_id)
-            self.send(
-                user_id,
-                "Заявка отправлена администратору. Когда её одобрят, я пришлю ссылку в чат. "
-                f"Доступ — на {days_word(self.cfg.trial_sec // DAY)} с момента входа.",
-            )
-            self.tell_admins(
-                f"Заявка в чат: {person(row)}{source_tag(row)}",
-                reply_markup={
-                    "inline_keyboard": [
-                        [
-                            {"text": "Одобрить", "callback_data": f"ok:{user_id}"},
-                            {"text": "Отклонить", "callback_data": f"no:{user_id}"},
-                        ]
+            self._open_request(sender, source)
+
+    def _resolve_payload(self, payload: str | None, user_id: int) -> tuple[str | None, int | None]:
+        """(sponsor source, parent id) from the /start payload. A parent's link carries the
+        parent's own sponsor source on to the child; a parent opening it themselves counts
+        as a plain start."""
+        if payload and payload.startswith(REF_PREFIX):
+            parent = self.store.visitor_by_ref(payload)
+            if parent is None or parent["tg_user_id"] == user_id:
+                return None, None
+            return parent["source"], parent["tg_user_id"]
+        return payload, None
+
+    def send_role_menu(self, user_id: int) -> None:
+        buttons = [
+            {"text": label, "callback_data": f"{ROLE}:{code}"}
+            for code, role in ROLE_CODES.items()
+            for label in [ROLE_BUTTONS[role]]
+        ]
+        self.send(
+            user_id,
+            "Расскажите, кто вы, — от этого зависит, что я пришлю дальше.",
+            reply_markup={"inline_keyboard": [buttons[:2], buttons[2:]]},
+        )
+
+    def on_role(self, query: dict, code: str) -> None:
+        sender = query["from"]
+        user_id = sender["id"]
+        role = ROLE_CODES.get(code)
+        if role is None:
+            self.answer(query, "Недоступно")
+            return
+        self.answer(query, ROLE_BUTTONS[role])
+        message = query.get("message") or {}
+        if "message_id" in message:
+            self.safe(
+                "editMessageText", chat_id=message["chat"]["id"],
+                message_id=message["message_id"], text=f"Ваш выбор: {ROLE_BUTTONS[role]}",
+            )  # fmt: skip
+        row = self.store.get(user_id)
+        if row is not None and row["status"] != "reset":
+            self.on_start(sender)  # already has a trial: answer as to a repeated /start
+            return
+        if self.chat_id is None:
+            self.send(user_id, "Бот ещё настраивается. Попробуйте позже.")
+            return
+        now = self.now()
+        self.store.see_visitor(user_id, sender.get("username"), display_name(sender), now)
+        self.store.set_role(user_id, role, now)
+        visitor = self.store.get_visitor(user_id)
+        if role == "student":
+            self._open_request(sender, visitor["source"], visitor["referred_by"])
+        elif role == "parent":
+            self._welcome_parent(visitor)
+        else:
+            self._welcome_guest(visitor)
+
+    def _ref_code(self, visitor) -> str:
+        if visitor["ref_code"]:
+            return visitor["ref_code"]
+        while True:
+            code = REF_PREFIX + "".join(secrets.choice(REF_ALPHABET) for _ in range(8))
+            if self.store.set_ref_code(visitor["tg_user_id"], code):
+                return code
+            if (fresh := self.store.get_visitor(visitor["tg_user_id"]))["ref_code"]:
+                return fresh["ref_code"]
+
+    def _welcome_parent(self, visitor) -> None:
+        user_id = visitor["tg_user_id"]
+        link = self._bot_link(self._ref_code(visitor))
+        bot = f"@{escape(self.bot_username)}" if self.bot_username else "этот бот"
+        self.send(
+            user_id,
+            "Спасибо! Ознакомительные чаты — для учеников, поэтому приглашение в них "
+            "получает сам ребёнок.\n\n"
+            "Перешлите ребёнку следующее сообщение. Когда он откроет ссылку, подпишется "
+            "на канал школы и выберет «Я ученик», я пришлю ему приглашение.",
+        )
+        self.send(
+            user_id,
+            "Привет! Это бот школы «Апекс». Он пригласит тебя в ознакомительные чаты школы.\n\n"
+            f"Открой ссылку в Telegram:\n{link}\n\n"
+            f"Подпишись на канал школы и выбери «Я ученик». Бот: {bot}",
+        )
+        self.tell_admins(
+            f"Родитель: {person(visitor)}{source_tag(visitor)} — получил ссылку для ребёнка."
+        )
+
+    def _welcome_guest(self, visitor) -> None:
+        url = self.required_channel_url
+        channel = f" в нашем канале: {url}" if url else "."
+        self.send(
+            visitor["tg_user_id"],
+            f"Рады видеть вас в наших рядах! Следите за развитием школы из первых рядов{channel}",
+        )
+        if visitor["role"] == "teacher":
+            self.tell_admins(f"Педагог: {person(visitor)}{source_tag(visitor)}")
+
+    def ref_tag(self, row) -> str:
+        """« [от родителя: …]» for someone who came by a parent's link."""
+        parent_id = row["referred_by"] if "referred_by" in row.keys() else None
+        if not parent_id:
+            return ""
+        parent = self.store.get_visitor(parent_id)
+        who = person(parent) if parent else f"id <code>{parent_id}</code>"
+        return f" [от родителя: {who}]"
+
+    def _open_request(self, sender: dict, source: str | None, referred_by: int | None = None):
+        """Ask for a trial: approved at once with AUTO_APPROVE, otherwise sent to admins."""
+        user_id = sender["id"]
+        self.store.request(
+            user_id, sender.get("username"), display_name(sender), self.now(), source, referred_by
+        )
+        if self.cfg.auto_approve:
+            self._auto_approve(user_id)
+            return
+        row = self.store.get(user_id)
+        self.send(
+            user_id,
+            "Заявка отправлена администратору. Когда её одобрят, я пришлю ссылку в чат. "
+            f"Доступ — на {days_word(self.cfg.trial_sec // DAY)} с момента входа.",
+        )
+        self.tell_admins(
+            f"Заявка в чат: {person(row)}{source_tag(row)}{self.ref_tag(row)}",
+            reply_markup={
+                "inline_keyboard": [
+                    [
+                        {"text": "Одобрить", "callback_data": f"ok:{user_id}"},
+                        {"text": "Отклонить", "callback_data": f"no:{user_id}"},
                     ]
-                },
-            )
+                ]
+            },
+        )
 
     def _make_join_link(self, chat_id: int, name: str, expires: int, now: int) -> str | None:
         if now < self.links_after:
@@ -833,6 +1012,13 @@ class Service:
                     message_id=message["message_id"], reply_markup={"inline_keyboard": []},
                 )  # fmt: skip
             self.on_start(sender, source=clean_source(raw_id))
+            return
+        if action == ROLE:
+            self.on_role(query, raw_id)
+            return
+        if action == PARENTS and admin_id in self.cfg.admin_ids:
+            self.answer(query, "Родители")
+            self.cmd_parents(admin_id, [raw_id] if raw_id.isdigit() else [])
             return
         if action == PANEL and admin_id in self.cfg.admin_ids:
             self._on_panel_callback(query, admin_id, raw_id)
@@ -1292,6 +1478,11 @@ class Service:
             f"Ждут решения: <b>{pending_cnt}</b> | Спонсорских ссылок: <b>{sources_cnt}</b>\n"
             f"Автоодобрение: <code>{auto_str}</code> | Канал: <code>{escape(sub_str)}</code>"
         )
+        if self.cfg.role_menu:
+            counts = self.store.role_counts()
+            text += "\nВыбрали в меню: " + " · ".join(
+                f"{label} {counts.get(role, 0)}" for role, label in ROLES.items()
+            )
         keyboard = [
             [
                 {"text": f"👥 В чате ({active_cnt})", "callback_data": f"{PANEL}:list"},
@@ -1301,6 +1492,18 @@ class Service:
                 {"text": f"🔗 Ссылки ({sources_cnt})", "callback_data": SRC_LIST},
                 {"text": "➕ Новая ссылка", "callback_data": SRC_NEW},
             ],
+            *(
+                [
+                    [
+                        {
+                            "text": f"👪 Родители ({len(self.store.parents())})",
+                            "callback_data": f"{PARENTS}:",
+                        }
+                    ]
+                ]
+                if self.cfg.role_menu
+                else []
+            ),
             [
                 {"text": "👤 Участник", "callback_data": f"{PANEL}:user"},
                 {"text": "🎟 Разовая ссылка", "callback_data": f"{PANEL}:link"},
@@ -1318,6 +1521,9 @@ class Service:
 
     def _show_user_card(self, admin_id: int, ref: str) -> None:
         row = self.store.find(ref)
+        if row is None and (visitor := self.store.find_visitor(ref)) is not None:
+            self._show_visitor_card(admin_id, visitor)
+            return
         if row is None:
             self.send(
                 admin_id,
@@ -1338,6 +1544,11 @@ class Service:
             person(row) + source_tag(row),
             f"Статус: <code>{row['status']}</code>",
         ]
+        visitor = self.store.get_visitor(uid)
+        if visitor is not None and visitor["role"]:
+            lines.append(f"В меню выбрал: {ROLES.get(visitor['role'], visitor['role'])}")
+        if tag := self.ref_tag(row):
+            lines.append(tag.strip(" []").capitalize())
         if row["joined_at"]:
             lines.append(f"Вошёл: {when(row['joined_at'])}")
         if row["expires_at"]:
@@ -1354,16 +1565,41 @@ class Service:
                     {"text": "➕ +30 дней", "callback_data": f"{PANEL}:ext:{uid}:30"},
                 ]
             )
-            buttons.append(
-                [{"text": "🚫 Убрать из чата", "callback_data": f"{PANEL}:rev:{uid}"}]
-            )
+            buttons.append([{"text": "🚫 Убрать из чата", "callback_data": f"{PANEL}:rev:{uid}"}])
         elif row["status"] in ("pending", "approved"):
-            buttons.append(
-                [{"text": "🚫 Отменить доступ", "callback_data": f"{PANEL}:rev:{uid}"}]
-            )
+            buttons.append([{"text": "🚫 Отменить доступ", "callback_data": f"{PANEL}:rev:{uid}"}])
         elif row["status"] in USED_UP:
+            buttons.append([{"text": "♻️ Разрешить заново", "callback_data": f"{PANEL}:rst:{uid}"}])
+        buttons.append(
+            [
+                {"text": "🔍 Другой участник", "callback_data": f"{PANEL}:user"},
+                {"text": "🏠 Панель", "callback_data": f"{PANEL}:home"},
+            ]
+        )
+        self.send(admin_id, "\n".join(lines), reply_markup={"inline_keyboard": buttons})
+
+    def _show_visitor_card(self, admin_id: int, visitor) -> None:
+        """Card of someone without a trial: a parent, a teacher, or one who has not chosen."""
+        role = ROLES.get(visitor["role"], "ещё не выбрал") if visitor["role"] else "ещё не выбрал"
+        lines = [
+            "<b>👤 Карточка участника</b>",
+            person(visitor) + source_tag(visitor),
+            f"В меню выбрал: {role}",
+            f"Впервые написал боту: {when(visitor['first_seen_at'])}",
+        ]
+        if tag := self.ref_tag(visitor):
+            lines.append(tag.strip(" []").capitalize())
+        buttons = []
+        if visitor["ref_code"]:
+            came = self.store.referred(visitor["tg_user_id"])
+            lines.append(f"По его ссылке пришли: {len(came)}")
             buttons.append(
-                [{"text": "♻️ Разрешить заново", "callback_data": f"{PANEL}:rst:{uid}"}]
+                [
+                    {
+                        "text": "👪 Кто пришёл по ссылке",
+                        "callback_data": f"{PARENTS}:{visitor['tg_user_id']}",
+                    }
+                ]
             )
         buttons.append(
             [
@@ -1372,6 +1608,60 @@ class Service:
             ]
         )
         self.send(admin_id, "\n".join(lines), reply_markup={"inline_keyboard": buttons})
+
+    def cmd_parents(self, admin_id: int, args: list[str]) -> None:
+        """Parents with their children's links, or who came by one parent's link."""
+        if args and args[0].isdigit():
+            parent = self.store.get_visitor(int(args[0]))
+            if parent is None or not parent["ref_code"]:
+                self.send(admin_id, "У этого человека нет ссылки для ребёнка.")
+                return
+            came = self.store.referred(parent["tg_user_id"])
+            lines = []
+            for v in came:
+                role = ROLES.get(v["role"], v["role"]) if v["role"] else "ещё не выбрал роль"
+                state = TRIAL_STATES.get(v["trial_status"], "") if v["trial_status"] else ""
+                joined = f", вошёл {when(v['joined_at'])}" if v["joined_at"] else ""
+                tail = f"; {state}{joined}" if state else ""
+                lines.append(f"• {person(v)} — {role}{tail}")
+            if not lines:
+                lines.append("По этой ссылке пока никто не переходил.")
+            self.send_long(
+                admin_id,
+                f"<b>Ссылка родителя</b> {person(parent)}{source_tag(parent)}\n"
+                f"<code>{escape(self._bot_link(parent['ref_code']))}</code>\n"
+                f"<b>Перешли: {len(came)}</b>",
+                lines,
+                reply_markup={
+                    "inline_keyboard": [
+                        [{"text": "👪 Все родители", "callback_data": f"{PARENTS}:"}]
+                    ]
+                },
+            )
+            return
+        parents = self.store.parents()
+        if not parents:
+            self.send(admin_id, "Родителей пока нет: никто не выбрал в меню «Я родитель».")
+            return
+        lines = [
+            f"• {person(p)}{source_tag(p)} — перешли: {p['came']}, вошли в чат: {p['joined']}"
+            for p in parents
+        ]
+        keyboard = [
+            [
+                {
+                    "text": f"👪 {p['display_name'][:22]} ({p['came']}/{p['joined']})",
+                    "callback_data": f"{PARENTS}:{p['tg_user_id']}",
+                }
+            ]
+            for p in parents[:10]
+        ]
+        self.send_long(
+            admin_id,
+            f"<b>Родители: {len(parents)}</b> — перешли по ссылке / вошли в чат",
+            lines,
+            reply_markup={"inline_keyboard": keyboard},
+        )
 
     def _on_panel_callback(self, query: dict, admin_id: int, payload: str) -> None:
         parts = payload.split(":")
@@ -1472,9 +1762,7 @@ class Service:
         self._awaiting_source.add(admin_id)
         lim = self.cfg.default_source_limit
         lim_note = (
-            f"по умолчанию лимит — <b>{lim}</b> человек"
-            if lim > 0
-            else "по умолчанию без лимита"
+            f"по умолчанию лимит — <b>{lim}</b> человек" if lim > 0 else "по умолчанию без лимита"
         )
         self.send(
             admin_id,
@@ -1594,9 +1882,7 @@ class Service:
                 lines.append("По этой ссылке пока никто не переходил.")
             buttons = []
             if saved is not None:
-                buttons.append(
-                    [{"text": "⚙️ Изменить лимит", "callback_data": f"{SRC_LIM}:{src}"}]
-                )
+                buttons.append([{"text": "⚙️ Изменить лимит", "callback_data": f"{SRC_LIM}:{src}"}])
                 if saved["revoked_at"] is None:
                     buttons.append(
                         [{"text": "🚫 Отозвать ссылку", "callback_data": f"{SRC_REVOKE}:{src}"}]
@@ -1702,13 +1988,19 @@ class Service:
         pending = [r for r in rows if r["status"] == "pending"]
         other = [r for r in rows if r["status"] not in ("active", "approved", "pending")]
 
+        visitors = {v["tg_user_id"]: v for v in self.store.all_visitors()}
+
         def fmt_row(row, detail: str = "") -> str:
             uname = f"@{row['username']}" if row["username"] else "-"
             src = f" | src={row['source']}" if row["source"] else ""
+            ref = f" | от родителя {row['referred_by']}" if row["referred_by"] else ""
+            visitor = visitors.get(row["tg_user_id"])
+            role = f" | роль={visitor['role']}" if visitor is not None and visitor["role"] else ""
             tail = f" | {detail}" if detail else ""
+            status = row["status"] if "status" in row.keys() else "без пробного доступа"
             return (
                 f"{row['tg_user_id']} | {uname} | {row['display_name']} | "
-                f"{row['status']}{src}{tail}"
+                f"{status}{role}{src}{ref}{tail}"
             )
 
         lines = [
@@ -1741,6 +2033,18 @@ class Service:
         for r in other:
             ts = r["removed_at"] or r["decided_at"] or r["requested_at"]
             lines.append(fmt_row(r, when(ts)))
+        with_trial = {r["tg_user_id"] for r in rows}
+        no_trial = [v for v in visitors.values() if v["tg_user_id"] not in with_trial]
+        if no_trial:
+            lines += [
+                "",
+                f"=== Без пробного доступа: родители, педагоги и др. ({len(no_trial)}) ===",
+            ]
+            for v in no_trial:
+                came = ""
+                if v["ref_code"]:
+                    came = f"по его ссылке пришли: {len(self.store.referred(v['tg_user_id']))}"
+                lines.append(fmt_row(v, came or when(v["first_seen_at"])))
 
         payload = ("\n".join(lines) + "\n").encode("utf-8")
         filename = f"participants-{stamp.strftime('%Y%m%d-%H%M')}.txt"

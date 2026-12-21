@@ -27,6 +27,7 @@ class Config:
     required_channel_url: str = ""  # optional invite/public URL for the "Subscribe" button
     sub_recheck_sec: int = 24 * HOUR  # delay after joining before re-checking channel subscription
     default_source_limit: int = 150  # default max unique users per sponsor link (0 = unlimited)
+    role_menu: bool = False  # after the channel check ask: student / parent / teacher / other
 
     @property
     def bot_id(self) -> int:
@@ -68,4 +69,5 @@ def from_env() -> Config:
         required_channel_url=os.environ.get("REQUIRED_CHANNEL_URL", "").strip(),
         sub_recheck_sec=int(float(os.environ.get("SUB_RECHECK_HOURS", "24")) * HOUR),
         default_source_limit=max(0, int(os.environ.get("SOURCE_LINK_LIMIT", "150"))),
+        role_menu=os.environ.get("ROLE_MENU", "").strip().lower() in ("1", "true", "yes", "on"),
     )
